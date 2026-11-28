@@ -313,6 +313,29 @@ async function handleEventFileUploadPost(
   return Response.json({ ok: true, path: objectPath, mode: "direct" });
 }
 
+function buildEventFileResponse(
+  body: BodyInit | null,
+  size: number,
+  contentType: string,
+  fileName: string,
+  forceDownload: boolean,
+  isHead: boolean,
+): Response {
+  const safeFileName = (fileName || "file").replace(/[^a-zA-Z0-9._ -]/g, "_");
+  const disposition = forceDownload ? "attachment" : "inline";
+  const headers: Record<string, string> = {
+    "Content-Type": contentType || "application/octet-stream",
+    "Content-Length": String(size),
+    "Content-Disposition": `${disposition}; filename="${safeFileName}"`,
+    "Cache-Control": "private, no-store",
+    "X-Content-Type-Options": "nosniff",
+  };
+  if (isHead) {
+    return new Response(null, { status: 200, headers });
+  }
+  return new Response(body, { status: 200, headers });
+}
+
 export async function handleEventFileRequest(request: Request): Promise<Response> {
   if (request.method === "POST") {
     const session = await verifyAdminRequest(request);
@@ -343,42 +366,31 @@ export async function handleEventFileRequest(request: Request): Promise<Response
     return Response.json({ error: "Invalid event file path." }, { status: 400 });
   }
 
+  const forceDownload = url.searchParams.get("download") === "1";
+  const isHead = request.method === "HEAD";
+
   const kvStream = await getEventFileStreamFromKv(rawPath);
   if (kvStream) {
-    const safeFileName = (kvStream.fileName || rawPath.split("/").pop() || "file").replace(
-      /[^a-zA-Z0-9._ -]/g,
-      "_",
+    return buildEventFileResponse(
+      kvStream.stream,
+      kvStream.size,
+      kvStream.contentType,
+      kvStream.fileName || rawPath.split("/").pop() || "file",
+      forceDownload,
+      isHead,
     );
-    const headers: Record<string, string> = {
-      "Content-Type": kvStream.contentType || "application/octet-stream",
-      "Content-Length": String(kvStream.size),
-      "Content-Disposition": `inline; filename="${safeFileName}"`,
-      "Cache-Control": "private, no-store",
-      "X-Content-Type-Options": "nosniff",
-    };
-    if (request.method === "HEAD") {
-      return new Response(null, { status: 200, headers });
-    }
-    return new Response(kvStream.stream, { status: 200, headers });
   }
 
   const localStored = await readLocalEventFile(rawPath);
   if (localStored) {
-    const safeFileName = (localStored.fileName || rawPath.split("/").pop() || "file").replace(
-      /[^a-zA-Z0-9._ -]/g,
-      "_",
+    return buildEventFileResponse(
+      localStored.bytes,
+      localStored.bytes.byteLength,
+      localStored.contentType,
+      localStored.fileName || rawPath.split("/").pop() || "file",
+      forceDownload,
+      isHead,
     );
-    const headers: Record<string, string> = {
-      "Content-Type": localStored.contentType || "application/octet-stream",
-      "Content-Length": String(localStored.bytes.byteLength),
-      "Content-Disposition": `inline; filename="${safeFileName}"`,
-      "Cache-Control": "private, no-store",
-      "X-Content-Type-Options": "nosniff",
-    };
-    if (request.method === "HEAD") {
-      return new Response(null, { status: 200, headers });
-    }
-    return new Response(localStored.bytes, { status: 200, headers });
   }
 
   // Fallback to Supabase private storage when running in serverless environments (e.g. Vercel)
@@ -391,19 +403,14 @@ export async function handleEventFileRequest(request: Request): Promise<Response
         .from("student-forum-files")
         .download(rawPath);
       if (!error && blob) {
-        const fileName = rawPath.split("/").pop() || "file";
-        const safeFileName = fileName.replace(/[^a-zA-Z0-9._ -]/g, "_");
-        const headers: Record<string, string> = {
-          "Content-Type": blob.type || inferContentTypeFromPath(rawPath),
-          "Content-Length": String(blob.size),
-          "Content-Disposition": `inline; filename="${safeFileName}"`,
-          "Cache-Control": "private, no-store",
-          "X-Content-Type-Options": "nosniff",
-        };
-        if (request.method === "HEAD") {
-          return new Response(null, { status: 200, headers });
-        }
-        return new Response(blob.stream(), { status: 200, headers });
+        return buildEventFileResponse(
+          blob.stream(),
+          blob.size,
+          blob.type || inferContentTypeFromPath(rawPath),
+          rawPath.split("/").pop() || "file",
+          forceDownload,
+          isHead,
+        );
       }
     }
   } catch (err) {

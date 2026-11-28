@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import {
   FileSpreadsheet,
   Download,
@@ -91,7 +91,8 @@ export function AdminEventsView({
 
   // Map of eventId -> loaded photo preview URLs
   const [eventPhotosMap, setEventPhotosMap] = useState<Record<string, LoadedPhoto[]>>({});
-  const [loadingEventPhotos, setLoadingEventPhotos] = useState<Record<string, boolean>>({});
+  const eventPhotosMapRef = useRef<Record<string, LoadedPhoto[]>>({});
+  const loadingPhotoIdsRef = useRef<Set<string>>(new Set());
 
   // Active Photo Gallery Lightbox State
   const [galleryOpen, setGalleryOpen] = useState(false);
@@ -101,6 +102,67 @@ export function AdminEventsView({
 
   // Deleting state
   const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  const triggerDownloadElement = (href: string, fileName?: string, newTab = false) => {
+    const a = document.createElement("a");
+    a.href = href;
+    if (fileName) a.download = fileName;
+    if (newTab) {
+      a.target = "_blank";
+      a.rel = "noreferrer";
+    }
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  };
+
+  const triggerAttachmentDownload = async (
+    objectPath: string | undefined,
+    fileName: string,
+    fallbackUrl: string | undefined,
+  ) => {
+    if (objectPath) {
+      try {
+        const localUrl = await getEventFileUrl(objectPath);
+        if (localUrl) {
+          triggerDownloadElement(localUrl, fileName);
+          return;
+        }
+      } catch {
+        // Fallback to server URL below
+      }
+    }
+
+    const resolvedUrl =
+      fallbackUrl ||
+      (objectPath ? `/api/event-file?path=${encodeURIComponent(objectPath)}` : undefined);
+    if (!resolvedUrl) return;
+
+    if (resolvedUrl.startsWith("/api/event-file")) {
+      const separator = resolvedUrl.includes("?") ? "&" : "?";
+      const attachmentUrl = resolvedUrl.includes("download=")
+        ? resolvedUrl
+        : `${resolvedUrl}${separator}download=1`;
+      triggerDownloadElement(attachmentUrl, fileName);
+      return;
+    }
+
+    if (resolvedUrl.startsWith("data:") || resolvedUrl.startsWith("blob:")) {
+      triggerDownloadElement(resolvedUrl, fileName);
+      return;
+    }
+
+    try {
+      const response = await fetch(resolvedUrl);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const blob = await response.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      triggerDownloadElement(objectUrl, fileName);
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 10000);
+    } catch {
+      triggerDownloadElement(resolvedUrl, fileName, true);
+    }
+  };
 
   const fetchAdminEvents = useCallback(async (silent = false) => {
     if (!silent) {
@@ -241,54 +303,64 @@ export function AdminEventsView({
   }, [fetchAdminEvents]);
 
   // Load photos for an individual event from download URLs or IndexedDB
-  const loadPhotosForEvent = async (ev: AdminEventRecord): Promise<LoadedPhoto[]> => {
-    if (loadingEventPhotos[ev.id]) {
-      return eventPhotosMap[ev.id] || [];
-    }
-    setLoadingEventPhotos((prev) => ({ ...prev, [ev.id]: true }));
+  const loadPhotosForEvent = useCallback(
+    async (ev: AdminEventRecord, forceReload = false): Promise<LoadedPhoto[]> => {
+      if (!forceReload && loadingPhotoIdsRef.current.has(ev.id)) {
+        return eventPhotosMapRef.current[ev.id] || [];
+      }
+      loadingPhotoIdsRef.current.add(ev.id);
 
-    const photos: LoadedPhoto[] = [];
+      try {
+        const photos: LoadedPhoto[] = [];
 
-    // 1. Direct download URLs (e.g. authenticated /api/event-file, data URLs, CDN or Supabase URLs)
-    if (ev.photo_download_urls && ev.photo_download_urls.length > 0) {
-      ev.photo_download_urls.forEach((url, i) => {
-        if (
-          url &&
-          (url.startsWith("/api/event-file") ||
-            url.startsWith("http") ||
-            url.startsWith("data:") ||
-            url.startsWith("blob:"))
-        ) {
-          photos.push({
-            url,
-            name: ev.photo_file_names?.[i] || `Photo ${i + 1}`,
+        // 1. Direct download URLs (authenticated /api/event-file, data URLs, CDN or Supabase URLs)
+        if (ev.photo_download_urls && ev.photo_download_urls.length > 0) {
+          ev.photo_download_urls.forEach((url, i) => {
+            if (
+              url &&
+              (url.startsWith("/api/event-file") ||
+                url.startsWith("http") ||
+                url.startsWith("data:") ||
+                url.startsWith("blob:"))
+            ) {
+              photos.push({
+                url,
+                name: ev.photo_file_names?.[i] || `Photo ${i + 1}`,
+              });
+            }
           });
         }
-      });
-    }
 
-    // 2. Fallback to IndexedDB for any photo slots not already backed by server/data URLs
-    if (ev.photo_object_paths && ev.photo_object_paths.length > 0) {
-      for (let i = 0; i < ev.photo_object_paths.length; i++) {
-        const p = ev.photo_object_paths[i];
-        if (!p) continue;
-        const name = ev.photo_file_names?.[i] || `Photo ${i + 1}`;
-        if (photos[i]) continue;
-        try {
-          const url = await getEventFileUrl(p);
-          if (url && !photos.some((ph) => ph.url === url)) {
-            photos.push({ url, name });
+        // 2. Fallback to IndexedDB or /api/event-file for any photo slots not already backed by server/data URLs
+        if (ev.photo_object_paths && ev.photo_object_paths.length > 0) {
+          for (let i = 0; i < ev.photo_object_paths.length; i++) {
+            const p = ev.photo_object_paths[i];
+            if (!p) continue;
+            const name = ev.photo_file_names?.[i] || `Photo ${i + 1}`;
+            if (photos[i]) continue;
+            try {
+              const url = (await getEventFileUrl(p)) || `/api/event-file?path=${encodeURIComponent(p)}`;
+              if (url && !photos.some((ph) => ph.url === url)) {
+                photos.push({ url, name });
+              }
+            } catch {
+              const fallbackUrl = `/api/event-file?path=${encodeURIComponent(p)}`;
+              if (!photos.some((ph) => ph.url === fallbackUrl)) {
+                photos.push({ url: fallbackUrl, name });
+              }
+            }
           }
-        } catch (err) {
-          console.warn("Could not read photo from IndexedDB:", p, err);
         }
-      }
-    }
 
-    setEventPhotosMap((prev) => ({ ...prev, [ev.id]: photos }));
-    setLoadingEventPhotos((prev) => ({ ...prev, [ev.id]: false }));
-    return photos;
-  };
+        eventPhotosMapRef.current = { ...eventPhotosMapRef.current, [ev.id]: photos };
+        setEventPhotosMap((prev) => ({ ...prev, [ev.id]: photos }));
+        return photos;
+      } finally {
+        loadingPhotoIdsRef.current.delete(ev.id);
+      }
+    },
+    [],
+  );
 
   // Open Photo Gallery Modal
   const handleOpenGallery = async (ev: AdminEventRecord, startingIndex = 0) => {
@@ -420,21 +492,11 @@ export function AdminEventsView({
 
   // Handle download of report
   const handleDownloadReport = async (ev: AdminEventRecord) => {
-    if (ev.report_object_path) {
-      const localUrl = await getEventFileUrl(ev.report_object_path);
-      if (localUrl) {
-        const a = document.createElement("a");
-        a.href = localUrl;
-        a.download = ev.report_file_name;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        return;
-      }
-    }
-    if (ev.report_download_url) {
-      window.open(ev.report_download_url, "_blank");
-    }
+    await triggerAttachmentDownload(
+      ev.report_object_path,
+      ev.report_file_name,
+      ev.report_download_url,
+    );
   };
 
   // Handle download of additional supporting document
@@ -443,21 +505,7 @@ export function AdminEventsView({
     fileName: string,
     downloadUrl: string | undefined,
   ) => {
-    if (objectPath) {
-      const localUrl = await getEventFileUrl(objectPath);
-      if (localUrl) {
-        const a = document.createElement("a");
-        a.href = localUrl;
-        a.download = fileName;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        return;
-      }
-    }
-    if (downloadUrl) {
-      window.open(downloadUrl, "_blank");
-    }
+    await triggerAttachmentDownload(objectPath, fileName, downloadUrl);
   };
 
   // Keyboard navigation for photo gallery
@@ -757,10 +805,26 @@ export function AdminEventsView({
                           {ev.report_content_type || "Document"}
                         </span>
                       </div>
+                      {/* Report View & Download */}
+                      {(ev.report_download_url || ev.report_object_path) && (
+                        <a
+                          href={
+                            ev.report_download_url ||
+                            `/api/event-file?path=${encodeURIComponent(ev.report_object_path)}`
+                          }
+                          target="_blank"
+                          rel="noreferrer"
+                          className="ml-auto md:ml-2 inline-flex items-center gap-1 rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs font-semibold text-foreground hover:bg-muted transition-colors"
+                          title="Open report in a new tab"
+                        >
+                          <Eye className="h-3.5 w-3.5" />
+                          <span>View</span>
+                        </a>
+                      )}
                       <button
                         type="button"
                         onClick={() => handleDownloadReport(ev)}
-                        className="ml-auto md:ml-2 inline-flex items-center gap-1.5 rounded-lg bg-primary/10 text-primary px-3 py-1.5 text-xs font-bold hover:bg-primary/20 transition-colors cursor-pointer"
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-primary/10 text-primary px-3 py-1.5 text-xs font-bold hover:bg-primary/20 transition-colors cursor-pointer"
                       >
                         <Download className="h-3.5 w-3.5" />
                         <span>Download</span>
@@ -781,10 +845,10 @@ export function AdminEventsView({
                         </span>
                       </div>
 
-                      {/* Photo Thumbnail Previews (Clickable) */}
+                      {/* Photo Thumbnail Previews (All Uploaded Photos, Clickable) */}
                       {photos.length > 0 && (
-                        <div className="flex items-center gap-1.5">
-                          {photos.slice(0, 3).map((ph, pIdx) => (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {photos.map((ph, pIdx) => (
                             <img
                               key={pIdx}
                               src={ph.url}
@@ -831,6 +895,21 @@ export function AdminEventsView({
                               <span className="font-semibold text-foreground max-w-[200px] truncate">
                                 {docName}
                               </span>
+                              {(docUrl || docPath) && (
+                                <a
+                                  href={
+                                    docUrl ||
+                                    `/api/event-file?path=${encodeURIComponent(docPath || "")}`
+                                  }
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2 py-0.5 font-semibold text-foreground hover:bg-muted transition-colors"
+                                  title={`Open ${docName}`}
+                                >
+                                  <Eye className="h-3 w-3" />
+                                  <span>View</span>
+                                </a>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => handleDownloadDocument(docPath, docName, docUrl)}
@@ -883,16 +962,22 @@ export function AdminEventsView({
 
               <div className="flex items-center gap-2 flex-shrink-0">
                 {galleryPhotos[galleryIndex] && (
-                  <a
-                    href={galleryPhotos[galleryIndex].url}
-                    download={galleryPhotos[galleryIndex].name || "event_photo.jpg"}
-                    target="_blank"
-                    rel="noreferrer"
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const activePhoto = galleryPhotos[galleryIndex];
+                      if (!activePhoto) return;
+                      void triggerAttachmentDownload(
+                        galleryEvent.photo_object_paths?.[galleryIndex],
+                        activePhoto.name || "event_photo.jpg",
+                        activePhoto.url,
+                      );
+                    }}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-bold transition-colors cursor-pointer"
                   >
                     <Download className="h-3.5 w-3.5" />
                     <span>Download</span>
-                  </a>
+                  </button>
                 )}
                 <button
                   type="button"
@@ -1006,6 +1091,7 @@ export function AdminEventsView({
               }
               return [savedEv, ...prev];
             });
+            await loadPhotosForEvent(savedEv, true);
             await fetchAdminEvents(true);
           }}
         />

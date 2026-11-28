@@ -869,15 +869,25 @@ describe("Event Submission Flow & Security Audit", () => {
       );
       expect(commitRes.success).toBe(true);
 
-      // 7. Streaming GET /api/event-file reassembles chunks accurately
+      // 7. Streaming GET /api/event-file reassembles chunks accurately (inline + attachment download)
       const getChunkedRes = await handleEventFileRequest(
         new Request(`http://localhost/api/event-file?path=${encodeURIComponent(reportPath)}`, {
           headers: { Cookie: cookie },
         }),
       );
       expect(getChunkedRes.status).toBe(200);
+      expect(getChunkedRes.headers.get("Content-Disposition")).toContain("inline;");
       const streamed = new Uint8Array(await getChunkedRes.arrayBuffer());
       expect(Array.from(streamed)).toEqual([...part0, ...part1]);
+
+      const downloadChunkedRes = await handleEventFileRequest(
+        new Request(
+          `http://localhost/api/event-file?path=${encodeURIComponent(reportPath)}&download=1`,
+          { headers: { Cookie: cookie } },
+        ),
+      );
+      expect(downloadChunkedRes.status).toBe(200);
+      expect(downloadChunkedRes.headers.get("Content-Disposition")).toContain("attachment;");
 
       // 8. Deleting files from KV removes chunk keys too
       await deleteEventFilesFromKv([reportPath, docPath]);
